@@ -12,6 +12,7 @@ from ro_json.utils import is_py3
 import pytest
 pytest.importorskip('pytz')
 import pytz
+import pytest
 
 
 DTOBJ = [
@@ -90,6 +91,24 @@ def test_serialization_remains_unchanged():
         '"hour": 2, "minute": 30, "second": 0, "microsecond": 0, '
         '"tzinfo": "Europe/Paris", "is_dst": false}'
     )
+
+
+def test_zoneinfo_datetime():
+    zoneinfo = pytest.importorskip('zoneinfo')
+    zone = zoneinfo.ZoneInfo('Europe/Paris')
+    for fold in (0, 1):
+        original = datetime(2023, 10, 29, 2, 30, tzinfo=zone, fold=fold)
+        restored = loads(dumps(original))
+        assert restored.tzinfo.zone == zone.key
+        assert restored.timestamp() == original.timestamp()
+
+
+def test_zoneinfo_time():
+    zoneinfo = pytest.importorskip('zoneinfo')
+    original = time(8, 30, tzinfo=zoneinfo.ZoneInfo('Europe/Paris'))
+    restored = loads(dumps(original))
+    assert restored.tzinfo.zone == original.tzinfo.key
+    assert restored.replace(tzinfo=None) == original.replace(tzinfo=None)
 
 
 def test_before_dst_fold():
