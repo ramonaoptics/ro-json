@@ -46,7 +46,7 @@ jobs:
 
       - name: Install dependencies
         run: |
-          export RO_JSON_GIT_DESCRIBE=${{ steps.ghd.outputs.describe }}
+          export RO_JSON_GIT_DESCRIBE=${{ steps.ghd.outputs.tag }}-${{ steps.ghd.outputs.distance }}-g${{ steps.ghd.outputs.short-sha }}
           python -m pip install --upgrade pip
           pip install setuptools pytest pathlib
           if [ "${{ matrix.with-numpy }}" = "true" ]; then
@@ -55,12 +55,12 @@ jobs:
 
       - name: Install package
         run: |
-          export RO_JSON_GIT_DESCRIBE=${{ steps.ghd.outputs.describe }}
+          export RO_JSON_GIT_DESCRIBE=${{ steps.ghd.outputs.tag }}-${{ steps.ghd.outputs.distance }}-g${{ steps.ghd.outputs.short-sha }}
           python -m pip install . -vvv
 
       - name: Run tests
         run: |
-          export RO_JSON_GIT_DESCRIBE=${{ steps.ghd.outputs.describe }}
+          export RO_JSON_GIT_DESCRIBE=${{ steps.ghd.outputs.tag }}-${{ steps.ghd.outputs.distance }}-g${{ steps.ghd.outputs.short-sha }}
           python --version
           pip check
           pytest -v --strict

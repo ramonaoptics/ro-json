@@ -39,3 +39,4 @@ jobs:
           password: ${{ secrets.PYPI_API_TOKEN }}
           print-hash: true
           verify-metadata: true
+          skip-existing: true
