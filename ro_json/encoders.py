@@ -1,6 +1,6 @@
 import warnings
 from base64 import standard_b64encode
-from datetime import datetime, date, time, timedelta
+from datetime import datetime, date, time, timedelta, timezone
 from decimal import Decimal
 from fractions import Fraction
 from functools import wraps
@@ -131,9 +131,18 @@ class TricksEncoder(JSONEncoder):
 		return _iterencode(o, 0)
 
 
-def _timezone_name(tzinfo):
+def _timezone_name(obj):
+	tzinfo = obj.tzinfo
 	# Named zones need their IANA identifier; tzname(None) may return None.
-	return getattr(tzinfo, 'zone', None) or getattr(tzinfo, 'key', None) or tzinfo.tzname(None)
+	name = getattr(tzinfo, 'zone', None) or getattr(tzinfo, 'key', None)
+	if name:
+		return name
+	if not isinstance(tzinfo, timezone):
+		name = tzinfo.tzname(None)
+	if name is None and obj.utcoffset() is not None:
+		# There is no zone to look up by name, so store the offset, e.g. `UTC+03:00`.
+		name = str(timezone(obj.utcoffset()))
+	return name
 
 
 def json_date_time_encode(obj, primitives=False):
@@ -150,7 +159,7 @@ def json_date_time_encode(obj, primitives=False):
 			('day', obj.day), ('hour', obj.hour), ('minute', obj.minute),
 			('second', obj.second), ('microsecond', obj.microsecond)])
 		if obj.tzinfo:
-			dct['tzinfo'] = _timezone_name(obj.tzinfo)
+			dct['tzinfo'] = _timezone_name(obj)
 			dct['is_dst'] = bool(obj.dst())
 	elif isinstance(obj, date):
 		dct = hashodict([('__date__', None), ('year', obj.year), ('month', obj.month), ('day', obj.day)])
@@ -158,7 +167,7 @@ def json_date_time_encode(obj, primitives=False):
 		dct = hashodict([('__time__', None), ('hour', obj.hour), ('minute', obj.minute),
 			('second', obj.second), ('microsecond', obj.microsecond)])
 		if obj.tzinfo:
-			dct['tzinfo'] = _timezone_name(obj.tzinfo)
+			dct['tzinfo'] = _timezone_name(obj)
 	elif isinstance(obj, timedelta):
 		if primitives:
 			return obj.total_seconds()
@@ -167,6 +176,8 @@ def json_date_time_encode(obj, primitives=False):
 				('microseconds', obj.microseconds)])
 	else:
 		return obj
+	if isinstance(obj, (datetime, time)) and obj.fold:
+		dct['fold'] = obj.fold
 	return dct
 
 
@@ -175,8 +186,9 @@ def enum_instance_encode(obj, primitives=False, with_enum_value=False):
 	imported in the same way.
 	:param primitives: If true, encode the enum values as primitive (more readable, but cannot be restored automatically).
 	:param with_enum_value: If true, the value of the enum is also exported (it is not used during import, as it should be constant).
+		Combined flags without a name of their own always include the value, because it is needed to restore them.
 	"""
-	from enum import Enum
+	from enum import Enum, Flag
 	if not isinstance(obj, Enum):
 		return obj
 	if primitives:
@@ -190,7 +202,7 @@ def enum_instance_encode(obj, primitives=False, with_enum_value=False):
 			name=obj.name,
 		),
 	)
-	if with_enum_value:
+	if with_enum_value or (isinstance(obj, Flag) and obj.name not in type(obj).__members__):
 		representation['__enum__']['value'] = obj.value
 	return representation
 
@@ -406,31 +418,97 @@ def json_set_encode(obj, primitives=False):
 	return obj
 
 
+def _pandas_column_key(name, primitives):
+	from numpy import bool_, floating, integer
+	if isinstance(name, (bool_, floating, integer)):
+		name = name.item()
+	if name is None or isinstance(name, (int, float)):
+		# Preserve JSON's true/false/null spelling without column metadata.
+		return JSONEncoder().encode(name) if primitives else str(name)
+	return name
+
+
+def _pandas_series_name(name):
+	from math import isfinite
+	from numpy import bool_, floating, integer
+	if isinstance(name, (bool_, floating, integer)):
+		# A `longdouble` stays as it is, so it is stored as text.
+		name = name.item()
+	if name is None or isinstance(name, int) or (isinstance(name, float) and isfinite(name)):
+		return name
+	return str(name)
+
+
+def _check_pandas_dtypes(dtypes):
+	from pandas import CategoricalDtype, PeriodDtype
+	for dtype in dtypes:
+		values = dtype.categories.dtype if isinstance(dtype, CategoricalDtype) else dtype
+		if isinstance(values, PeriodDtype):
+			raise TypeError('pandas data of type {} could not be encoded, its values would be lost'.format(values))
+
+
+def _pandas_categories(dtype):
+	"""
+	Describe the categories of a categorical column, `None` for other columns.
+	"""
+	from pandas import CategoricalDtype
+	from pandas.api.types import pandas_dtype
+	if not isinstance(dtype, CategoricalDtype):
+		return None
+	type_name = str(dtype.categories.dtype)
+	try:
+		pandas_dtype(type_name)
+	except TypeError:
+		raise TypeError('pandas categories of type {} could not be encoded, the type could not be loaded'.format(type_name))
+	nanoseconds = getattr(dtype.categories, 'nanosecond', getattr(dtype.categories, 'nanoseconds', None))
+	if nanoseconds is not None and (nanoseconds != 0).any():
+		# The values are stored in microseconds, so they would not match their category.
+		raise ValueError('pandas categories with nanoseconds could not be encoded, their values would be lost')
+	return hashodict((
+		('values', tuple(dtype.categories.values)),
+		('type', type_name),
+		('ordered', bool(dtype.ordered)),
+	))
+
+
 def pandas_encode(obj, primitives=False):
 	from pandas import DataFrame, Series
+	if isinstance(obj, (DataFrame, Series)) and not primitives:
+		_check_pandas_dtypes(obj.dtypes if isinstance(obj, DataFrame) else (obj.dtype,))
 	if isinstance(obj, DataFrame):
 		repr = hashodict()
-		index_in_meta = not primitives and 'index' in obj.columns.values
+		columns = tuple(obj.columns)
+		has_index_column = 'index' in columns
 		if not primitives:
 			repr['__pandas_dataframe__'] = hashodict((
-				('column_order', tuple(obj.columns.values)),
+				('column_order', columns),
 				('types', tuple(str(dt) for dt in obj.dtypes)),
 			))
-			if index_in_meta:
+			categories = tuple(_pandas_categories(dt) for dt in obj.dtypes)
+			if any(categories):
+				repr['__pandas_dataframe__']['categories'] = categories
+			if has_index_column:
 				# a column named 'index' would clash with the index key, so store the index in the metadata
 				repr['__pandas_dataframe__']['index'] = tuple(obj.index.values)
-		if not index_in_meta:
+		if not has_index_column:
 			repr['index'] = tuple(obj.index.values)
-		for k, name in enumerate(obj.columns.values):
-			repr[name] = tuple(obj.iloc[:, k].values)
+		for k, name in enumerate(columns):
+			# JSON object keys are strings; keep the original labels in column_order.
+			key = _pandas_column_key(name, primitives)
+			if key in repr:
+				raise ValueError('Duplicate DataFrame column key: {}'.format(key))
+			repr[key] = tuple(obj.iloc[:, k].values)
 		return repr
 	if isinstance(obj, Series):
 		repr = hashodict()
 		if not primitives:
 			repr['__pandas_series__'] = hashodict((
-				('name', str(obj.name)),
+				('name', _pandas_series_name(obj.name)),
 				('type', str(obj.dtype)),
 			))
+			categories = _pandas_categories(obj.dtype)
+			if categories:
+				repr['__pandas_series__']['categories'] = categories
 		repr['index'] = tuple(obj.index.values)
 		repr['data'] = tuple(obj.values)
 		return repr
@@ -480,6 +558,10 @@ def numpy_encode(obj, primitives=False, properties=None):
 			# elements from which compact storage is used.
 			if isinstance(use_compact, int) and not isinstance(use_compact, bool):
 				use_compact = obj.size >= use_compact
+			if obj.dtype.hasobject:
+				# The memory of an object array only holds pointers, so its contents
+				# can only be stored as text.
+				use_compact = False
 			if use_compact:
 				# compact format is C order only; Corder below must describe the written bytes
 				if not obj.flags['C_CONTIGUOUS']:
@@ -520,6 +602,9 @@ def _ndarray_to_bin_str(array, do_compress, store_endianness):
 	if store_endianness != 'suppress':
 		byteorder = '<' if (store_endianness or sys.byteorder) == 'little' else '>'
 		array = array.astype(array.dtype.newbyteorder(byteorder), copy=False)
+	# NumPy cannot expose datetime64 or timedelta64 directly through the buffer protocol.
+	if array.dtype.kind in 'Mm':
+		array = array.view('int64')
 	data = array.data
 	if do_compress:
 		small = gzip_compress(data, compresslevel=9)
