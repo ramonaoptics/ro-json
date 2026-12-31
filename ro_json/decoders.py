@@ -2,11 +2,13 @@ import sys
 import warnings
 from base64 import standard_b64decode
 from collections import OrderedDict
-from datetime import datetime, date, time, timedelta
+from datetime import datetime, date, time, timedelta, timezone
 from decimal import Decimal
 from fractions import Fraction
+from re import compile as re_compile
 
 from ro_json import NoEnumException, NoPandasException, NoNumpyException
+from .encoders import _pandas_column_key
 from .utils import ClassInstanceHookBase, nested_index, str_type, gzip_decompress, filtered_wrapper
 
 
@@ -47,6 +49,22 @@ class TricksPairHook(object):
 		return map
 
 
+# How `datetime.timezone` names a fixed offset, e.g. `UTC+03:00`.
+_UTC_OFFSET = re_compile(r'UTC([+-])(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{6}))?)?')
+
+
+def _fixed_timezone(name):
+	"""
+	Return the timezone for a fixed offset like `UTC+03:00`, or None if `name` is not an offset.
+	"""
+	match = _UTC_OFFSET.fullmatch(name or '')
+	if not match:
+		return None
+	hours, minutes, seconds, microseconds = (int(part or 0) for part in match.groups()[1:])
+	offset = timedelta(hours=hours, minutes=minutes, seconds=seconds, microseconds=microseconds)
+	return timezone(-offset if match.group(1) == '-' else offset)
+
+
 def json_date_time_hook(dct):
 	"""
 	Return an encoded date, time, datetime or timedelta to it's python representation, including optional timezone.
@@ -57,6 +75,9 @@ def json_date_time_hook(dct):
 	def get_tz(dct):
 		if not 'tzinfo' in dct:
 			return None
+		fixed = _fixed_timezone(dct['tzinfo'])
+		if fixed is not None:
+			return fixed
 		try:
 			import pytz
 		except ImportError as err:
@@ -72,15 +93,18 @@ def json_date_time_hook(dct):
 	elif '__time__' in dct:
 		tzinfo = get_tz(dct)
 		return time(hour=dct.get('hour', 0), minute=dct.get('minute', 0), second=dct.get('second', 0),
-			microsecond=dct.get('microsecond', 0), tzinfo=tzinfo)
+			microsecond=dct.get('microsecond', 0), tzinfo=tzinfo, fold=dct.get('fold', 0))
 	elif '__datetime__' in dct:
 		tzinfo = get_tz(dct)
 		dt = datetime(year=dct.get('year', 0), month=dct.get('month', 0), day=dct.get('day', 0),
 			hour=dct.get('hour', 0), minute=dct.get('minute', 0), second=dct.get('second', 0),
-			microsecond=dct.get('microsecond', 0))
+			microsecond=dct.get('microsecond', 0), fold=dct.get('fold', 0))
 		if tzinfo is None:
 			return dt
-		return tzinfo.localize(dt, is_dst=dct.get('is_dst', None))
+		if isinstance(tzinfo, timezone):
+			return dt.replace(tzinfo=tzinfo)
+		localized = tzinfo.localize(dt, is_dst=dct.get('is_dst', None))
+		return localized.replace(fold=dt.fold)
 	elif '__timedelta__' in dct:
 		return timedelta(days=dct.get('days', 0), seconds=dct.get('seconds', 0),
 			microseconds=dct.get('microseconds', 0))
@@ -100,7 +124,7 @@ def json_complex_hook(dct):
 		return dct
 	parts = dct['__complex__']
 	assert len(parts) == 2
-	return parts[0] + parts[1] * 1j
+	return complex(parts[0], parts[1])
 
 
 def json_bytes_hook(dct):
@@ -177,10 +201,15 @@ class EnumInstanceHook(ClassInstanceHookBase):
 			return dct
 		if '__enum__' not in dct:
 			return dct
+		from enum import Flag
 		cls_lookup_map = properties.get('cls_lookup_map', {})
 		mod, name = dct['__enum__']['__enum_instance_type__']
 		Cls = self.get_cls_from_instance_type(mod, name, cls_lookup_map=cls_lookup_map)
-		return Cls[dct['__enum__']['name']]
+		member_name = dct['__enum__']['name']
+		if 'value' in dct['__enum__'] and issubclass(Cls, Flag) and member_name not in Cls.__members__:
+			# A combination of flags, like `Perm.R | Perm.W`, is not a named member.
+			return Cls(dct['__enum__']['value'])
+		return Cls[member_name]
 
 
 class ClassInstanceHook(ClassInstanceHookBase):
@@ -217,6 +246,12 @@ class ClassInstanceHook(ClassInstanceHookBase):
 		return obj
 
 
+def _lists_to_tuples(item):
+	if isinstance(item, list):
+		return tuple(_lists_to_tuples(value) for value in item)
+	return item
+
+
 def json_set_hook(dct):
 	"""
 	Return an encoded set to it's python representation.
@@ -225,7 +260,27 @@ def json_set_hook(dct):
 		return dct
 	if '__set__' not in dct:
 		return dct
-	return set((tuple(item) if isinstance(item, list) else item) for item in dct['__set__'])
+	return set(_lists_to_tuples(item) for item in dct['__set__'])
+
+
+def _pandas_column(data, type_name, categories=None):
+	"""
+	Restore the values of a DataFrame column or a Series, including pandas types like `category` or `Int64`.
+	"""
+	from pandas import CategoricalDtype, DatetimeTZDtype, PeriodDtype, Series
+	from pandas.api.types import pandas_dtype
+	dtype = pandas_dtype(type_name)
+	if categories is not None:
+		# Files from older versions don't have the categories.
+		values = _pandas_column(categories['values'], categories['type'])
+		dtype = CategoricalDtype(values, ordered=categories['ordered'])
+	if isinstance(dtype, PeriodDtype):
+		raise TypeError('Cannot load pandas data of type {}, the values were not stored'.format(type_name))
+	if isinstance(dtype, DatetimeTZDtype):
+		# Values are stored in UTC, whichever timezone the column has.
+		utc = Series(data, dtype='datetime64[{}]'.format(dtype.unit)).dt.tz_localize('UTC')
+		return utc.dt.tz_convert(dtype.tz).array
+	return Series(data, dtype=dtype).array
 
 
 def pandas_hook(dct):
@@ -238,16 +293,15 @@ def pandas_hook(dct):
 			from pandas import DataFrame
 		except ImportError:
 			raise NoPandasException('Trying to decode a map which appears to repr esent a pandas data structure, but pandas appears not to be installed.')
-		from numpy import dtype, array
 		meta = dct.pop('__pandas_dataframe__')
 		if 'index' in meta:
 			indx = meta['index']
 		else:
 			indx = dct.pop('index') if 'index' in dct else None
-		dtypes = dict((colname, dtype(tp)) for colname, tp in zip(meta['column_order'], meta['types']))
 		data = OrderedDict()
-		for name, col in dct.items():
-			data[name] = array(col, dtype=dtypes[name])
+		categories = meta.get('categories', (None,) * len(meta['types']))
+		for name, tp, cats in zip(meta['column_order'], meta['types'], categories):
+			data[name] = _pandas_column(dct[_pandas_column_key(name, primitives=False)], tp, cats)
 		return DataFrame(
 			data=data,
 			index=indx,
@@ -259,11 +313,12 @@ def pandas_hook(dct):
 		from pandas.api.types import pandas_dtype
 		meta = dct.pop('__pandas_series__')
 		indx = dct.pop('index') if 'index' in dct else None
+		data = _pandas_column(dct['data'], meta['type'], meta.get('categories'))
 		return Series(
-			data=dct['data'],
+			data=data,
 			index=indx,
 			name=meta['name'],
-			dtype=pandas_dtype(meta['type']),
+			dtype=data.dtype if 'categories' in meta else pandas_dtype(meta['type']),
 		)
 	return dct	# impossible
 

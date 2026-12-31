@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 
 from collections import OrderedDict
-from datetime import datetime, time, date, timedelta
+from datetime import datetime, time, date, timedelta, timezone
 from decimal import Decimal
 from fractions import Fraction
 from functools import partial
@@ -10,6 +10,7 @@ from io import BytesIO, StringIO
 from math import pi, exp
 from os.path import join
 from tempfile import mkdtemp
+from unittest.mock import Mock
 from warnings import catch_warnings, simplefilter
 
 import pytest
@@ -159,6 +160,23 @@ def test_strip_comments():
 	assert valid == test_json_without_comments.replace('#', '//')
 
 
+@pytest.mark.parametrize('text', (
+	'say "#1"', '\\"#', '"//', 'a \\ "b" // c', 'a.b("\\", "/")\nf.g("#")\n', '', '"', '\\',
+))
+@pytest.mark.parametrize('comment', ('', ' # comment', ' // "comment"', ' # it "is'))
+def test_strip_comments_keeps_strings(text, comment):
+	source = dumps({text: text, 'other': [text, 1]})
+	assert strip_comments(source + comment) == source
+	assert loads(source + comment, ignore_comments=True) == {text: text, 'other': [text, 1]}
+
+
+def test_comments_preserve_unicode_separators():
+	text = u'one\u0085two\u2028three\u2029four'
+	for newline in ('\n', '\r\n', '\r'):
+		source = '[ // first line' + newline + '"' + text + '" # last value' + newline + ']'
+		assert loads(source, ignore_comments=True) == [text]
+
+
 def test_ignore_comments_deprecation():
 	# https://github.com/mverleg/pyjson_tricks/issues/74
 
@@ -217,6 +235,13 @@ def test_string_compression():
 	assert ordered_map == data3
 
 
+def test_flush_without_fileno():
+	stream = Mock(spec=['write', 'flush'])
+	dump(nonpdata, stream, force_flush=True)
+	stream.write.assert_called_once_with(dumps(nonpdata))
+	stream.flush.assert_called_once_with()
+
+
 def test_flush_no_errors():
 	# just tests that flush doesn't cause problems; checking actual flushing is too messy.
 	path = join(mkdtemp(), 'pytest-nonp.json')
@@ -254,6 +279,19 @@ def test_hooks_called_once_if_no_comments():
 	result = loads('{"abc": 123}', ignore_comments=None, extra_obj_pairs_hooks=(counting_hook,))
 	assert result == {"abc": 123}
 	assert call_count[0] == 1
+
+
+def test_hook_value_error_is_not_retried():
+	calls = []
+	def hook(obj):
+		calls.append(obj)
+		if len(calls) == 1:
+			raise ValueError('hook failed')
+		return obj
+
+	with raises(ValueError, match='hook failed'):
+		loads('{"abc": 123}', extra_obj_pairs_hooks=(hook,))
+	assert len(calls) == 1
 
 
 def test_hooks_called_once_if_comment_before():
@@ -421,6 +459,12 @@ def test_complex_number():
 	assert obj == 4.2 + 3.7j
 
 
+def test_complex_infinity_and_negative_zero():
+	inf = float('inf')
+	for obj in (complex(1, inf), complex(inf, 1), complex(-inf, -inf), complex(-0.0, 1), complex(0.0, -0.0)):
+		assert repr(loads(dumps(obj, allow_nan=True))) == repr(obj)
+
+
 def test_float_precision():
 	json = dumps([pi])
 	back = loads(json)
@@ -437,6 +481,11 @@ def test_set():
 	back = loads(json)
 	assert isinstance(back[0]['set'], list)
 	assert setdata[0]['set'] == set(tuple(q) if isinstance(q, list) else q for q in back[0]['set'])
+
+
+def test_set_with_nested_tuples():
+	original = {((1, 2), 3), (4, (5, (6, 'a'))), ()}
+	assert loads(dumps(original)) == original
 
 
 def test_special_nr_parsing():
@@ -527,6 +576,17 @@ def test_naive_date_time():
 			'"second": 59, "microsecond": 7}'
 	obj = loads(txt)
 	assert obj == datetime(year=1988, month=3, day=15, hour=8, minute=3, second=59, microsecond=7)
+
+
+@pytest.mark.parametrize('value', (
+	datetime(2025, 11, 2, 1, 30, fold=1),
+	time(1, 30, fold=1),
+))
+def test_naive_fold_round_trip(value):
+	restored = loads(dumps(value))
+	assert restored == value
+	assert restored.fold == 1
+	assert '"fold"' not in dumps(value.replace(fold=0))
 
 
 def test_primitive_naive_date_time():
@@ -751,3 +811,9 @@ def test_bytes_primitive_repr():
 	bck = loads(json)
 	assert inp == bck
 
+
+def test_fixed_offset():
+	original = datetime(2023, 10, 29, 2, 30, tzinfo=timezone(timedelta(hours=3)))
+	restored = loads(dumps(original))
+	assert restored == original
+	assert restored.utcoffset() == timedelta(hours=3)

@@ -1,5 +1,5 @@
 import warnings
-from json import loads as json_loads
+from json import JSONDecodeError, loads as json_loads
 from os import fsync
 from sys import exc_info
 
@@ -188,10 +188,12 @@ def dump(obj, fp, sort_keys=None, cls=None, obj_encoders=DEFAULT_ENCODERS, extra
 		if force_flush:
 			fh.flush()
 			try:
-				if fh.fileno() is not None:
-					fsync(fh.fileno())
-			except (ValueError,):
-				pass
+				fd = fh.fileno()
+			except (AttributeError, ValueError):
+				# File-like streams may lack fileno() or raise io.UnsupportedOperation.
+				fd = None
+			if fd is not None:
+				fsync(fd)
 		if isinstance(fp, str_type):
 			fh.close()
 	return txt
@@ -246,7 +248,7 @@ def loads(string, preserve_order=True, ignore_comments=None, decompression=None,
 		try:
 			# first try to parse without stripping comments
 			return _strip_loads(string, hook, False, **jsonkwargs)
-		except ValueError:
+		except JSONDecodeError:
 			# if this fails, re-try parsing after stripping comments
 			result = _strip_loads(string, hook, True, **jsonkwargs)
 			if not getattr(loads, '_ignore_comments_warned', False):
